@@ -22,3 +22,4 @@ jobs:
           GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
           GARMIN_TOKENS_B64: ${{ secrets.GARMIN_TOKENS_B64 }}
           DAYS_BACK: "3"
+          DRIVE_FOLDER_ID: ${{ vars.DRIVE_FOLDER_ID }}
