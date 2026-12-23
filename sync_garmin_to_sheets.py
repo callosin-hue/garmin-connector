@@ -1,7 +1,7 @@
 """Sincroniza Garmin Connect con la hoja Plan_Epic_2027.
 
 Escribe SOLO estas celdas de las pestañas "Sem N" (lo demás es manual y no se toca):
-    Sueño (h) | FC media | Peso (kg)                  -> datos del día
+    Sueño (h) | FC media | Peso (kg) | RPE (1-10)      -> datos del día
     Datos Garmin... | Tiempo total | Ritmo medio...   -> actividades del día
 
 Además, si existe la pestaña "Garmin diario" la actualiza (o la crea) con
@@ -17,6 +17,7 @@ Variables de entorno:
     DAYS_BACK           opcional, por defecto 3
     DRY_RUN             opcional, "1" = solo imprime, no escribe nada
     DRIVE_FOLDER_ID     opcional, carpeta de Drive donde archivar las actividades
+    TOKENS_OUT          opcional, ruta donde dejar los tokens renovados (base64)
 
 Dependencias: gspread, garminconnect, google-api-python-client, google-auth
 """
@@ -39,6 +40,7 @@ DRIVE_FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID")
 HEADER_ROW = 5          # fila de cabeceras en cada pestaña "Sem N"
 FIRST_DAY_ROW = 6       # fila del lunes (el domingo es FIRST_DAY_ROW + 6)
 DAILY_SHEET = "Garmin diario"
+MAX_SERIES = 40         # máximo de series por actividad en la celda
 
 # Cabecera de la hoja -> clave interna
 SIMPLE_COLS = {"Sueño (h)": "sueno", "FC media": "fc", "Peso (kg)": "peso",
@@ -86,10 +88,12 @@ def lap_line(kind: str, i: int, lap: dict) -> str:
     hr_txt = f" · {round(hr)} lpm" if hr else ""
     if kind == "NATACIÓN":
         return f"{i}) {mmss(dur)} · {pace_100(speed)} · {round(dist)} m{hr_txt}"
-    if kind == "CARRERA":
+    if kind in ("CARRERA", "ANDAR"):
         return f"{i}) {mmss(dur)} · {pace_km(speed)} · {num(dist / 1000, 2)} km{hr_txt}"
-    pw_txt = f" · {round(pw)} W" if pw else ""
-    return f"{i}) {mmss(dur)} · {num(speed * 3.6)} km/h{pw_txt}{hr_txt}"
+    if kind in ("BICI", "RODILLO"):
+        pw_txt = f" · {round(pw)} W" if pw else ""
+        return f"{i}) {mmss(dur)} · {num(speed * 3.6)} km/h{pw_txt}{hr_txt}"
+    return ""      # GYM y otros: sin series
 
 
 def describe(act: dict, laps: list) -> dict:
@@ -101,29 +105,115 @@ def describe(act: dict, laps: list) -> dict:
     hr, hrmax = act.get("averageHR"), act.get("maxHR")
     pw, npw = act.get("avgPower"), act.get("normPower")
 
-    lines = [lap_line(kind, i, lap) for i, lap in enumerate(laps, 1)]
+    if kind == "NATACIÓN":   # los descansos (vueltas sin distancia) no se listan
+        laps = [lap for lap in laps if (lap.get("distance") or 0) > 0]
+    lines = [t for t in (lap_line(kind, i, lap) for i, lap in enumerate(laps, 1)) if t]
+    if len(lines) > MAX_SERIES:
+        extra = len(lines) - MAX_SERIES
+        lines = lines[:MAX_SERIES] + [f"... (+{extra} series más)"]
+
+    parts = []
     if kind == "NATACIÓN":
-        main = f"{pace_100(speed)} · {round(dist)} m"
-    elif kind == "CARRERA":
-        main = f"{pace_km(speed)} · {num(dist / 1000, 2)} km"
-    else:
-        main = f"{num(speed * 3.6)} km/h · {num(dist / 1000, 2)} km"
+        parts.append(f"{pace_100(speed)} · {round(dist)} m")
+    elif kind in ("CARRERA", "ANDAR"):
+        parts.append(f"{pace_km(speed)} · {num(dist / 1000, 2)} km")
+    elif kind in ("BICI", "RODILLO") or (dist > 0 and speed > 0):
+        txt = f"{num(speed * 3.6)} km/h · {num(dist / 1000, 2)} km"
         if pw:
-            main += f" · {round(pw)} W" + (f" (NP {round(npw)})" if npw else "")
+            txt += f" · {round(pw)} W" + (f" (NP {round(npw)})" if npw else "")
+        parts.append(txt)
     if hr:
-        main += f" · FC {round(hr)}" + (f"/{round(hrmax)}" if hrmax else "")
-    return {"kind": kind, "laps": "\n".join(lines), "time": mmss(dur), "main": main}
+        parts.append(f"FC {round(hr)}" + (f"/{round(hrmax)}" if hrmax else ""))
+    return {"kind": kind, "laps": "\n".join(lines), "time": mmss(dur),
+            "main": " · ".join(parts)}
 
 
 # ----------------------------------------------------------------- Garmin
+API = None              # cliente de Garmin (para guardar los tokens al final)
+TOKEN_DIR = None        # carpeta temporal con los tokens
+TOKENS_BEFORE = {}      # contenido de los tokens al empezar
+
+
+def snapshot(folder: str) -> dict:
+    out = {}
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                out[name] = f.read()
+    return out
+
+
+def save_tokens() -> None:
+    """Si los tokens cambiaron (renovados), los deja en TOKENS_OUT en base64."""
+    out = os.environ.get("TOKENS_OUT")
+    if not out or API is None or TOKEN_DIR is None:
+        return
+    for obj in (getattr(API, "client", None), getattr(API, "garth", None)):
+        if obj is not None and hasattr(obj, "dump"):
+            try:
+                obj.dump(TOKEN_DIR)
+                break
+            except Exception as e:
+                print(f"No se pudo volcar el estado de los tokens: {e}", flush=True)
+    after = snapshot(TOKEN_DIR)
+    if after == TOKENS_BEFORE:
+        print("Tokens sin cambios: no se actualiza el secreto.", flush=True)
+        return
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in after.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with open(out, "w") as f:
+        f.write(base64.b64encode(buf.getvalue()).decode())
+    print("Tokens renovados: el workflow actualizará el secreto.", flush=True)
+
+
 def garmin_client() -> Garmin:
+    global API, TOKEN_DIR, TOKENS_BEFORE
     tmp = tempfile.mkdtemp()
     raw = base64.b64decode(os.environ["GARMIN_TOKENS_B64"])
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
         tar.extractall(tmp, filter="data")
+    TOKENS_BEFORE = snapshot(tmp)
+    print(f"Tokens restaurados: {sorted(os.listdir(tmp))}", flush=True)
     api = Garmin()
-    api.login(tmp)
+    try:
+        api.login(tmp)
+    except Exception as e:
+        print(f"ERROR en el login de Garmin: {type(e).__name__}: {e}", flush=True)
+        print("Pistas: 401/expired = token caducado, genera uno nuevo con "
+              "get_garmin_token.py; 429 = demasiados intentos, espera; "
+              "403/Cloudflare = Garmin bloquea la IP de GitHub.", flush=True)
+        raise
+    print("Login de Garmin OK", flush=True)
+    API, TOKEN_DIR = api, tmp
     return api
+
+
+def activity_rpe(api: Garmin, act: dict):
+    """RPE (1-10) de una actividad, o None si no lo registraste en el reloj.
+
+    Garmin lo guarda en escala 0-100 en pasos de 10 (50 = RPE 5). Si el campo
+    no viene en el listado, se consulta el detalle de la actividad.
+    """
+    raw = act.get("directWorkoutRpe")
+    if raw is None:
+        try:
+            det = api.get_activity(act["activityId"]) or {}
+            raw = (det.get("summaryDTO") or {}).get("directWorkoutRpe")
+            if raw is None:
+                raw = det.get("directWorkoutRpe")
+        except Exception as e:
+            print(f"  RPE detalle {act.get('activityId')}: {e}", flush=True)
+    print(f"  actividad {act.get('activityId')} "
+          f"({(act.get('activityType') or {}).get('typeKey')}): RPE bruto={raw}",
+          flush=True)
+    if not raw:
+        return None
+    return max(1, min(10, round(raw / 10)))
 
 
 def day_metrics(api: Garmin, d: date, acts: list) -> dict:
@@ -146,12 +236,10 @@ def day_metrics(api: Garmin, d: date, acts: list) -> dict:
     if total:
         out["fc"] = round(sum(h * w for h, w in pairs) / total)
 
-    # RPE que apuntas en el reloj al terminar (se queda el más alto del día).
-    # Garmin lo guarda normalmente en décimas (70 = RPE 7); se acepta también 1-10.
-    rpes = [a["directWorkoutRpe"] for a in acts if a.get("directWorkoutRpe")]
+    # RPE que apuntas en el reloj al terminar (se queda el más alto del día)
+    rpes = [r for r in (activity_rpe(api, a) for a in acts) if r]
     if rpes:
-        top = max(rpes)
-        out["rpe"] = round(top / 10) if top > 10 else top
+        out["rpe"] = max(rpes)
 
     try:  # peso (Garmin lo devuelve en gramos)
         lst = (api.get_body_composition(ds) or {}).get("dateWeightList") or []
@@ -338,10 +426,14 @@ def archive_activities(api: Garmin, info: dict, d: date, items: list) -> None:
 
 # ------------------------------------------------------------------- Main
 def main() -> None:
+    print("1/3 Conectando con Garmin...", flush=True)
     api = garmin_client()
+    print("2/3 Conectando con Google Sheets...", flush=True)
     info = json.loads(os.environ["GOOGLE_SA_JSON"])
     gc = gspread.service_account_from_dict(info)
     sh = gc.open_by_key(SHEET_ID)
+    print(f"Hoja abierta: {sh.title}", flush=True)
+    print("3/3 Leyendo datos de Garmin y escribiendo...", flush=True)
 
     today = date.today()
     days = [today - timedelta(days=i) for i in range(DAYS_BACK)]
@@ -364,4 +456,16 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    import traceback
+
+    code = 0
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        print("\nERROR: el script falló. La causa está en el traceback de arriba.",
+              flush=True)
+        code = 1
+    save_tokens()
+    sys.exit(code)
